@@ -25,6 +25,10 @@ export class ChatToMessagesSseTransform extends Transform {
   private toolBlocks = new Map<number, number>(); // chat tool index -> anthropic block index
   private model: string | null;
   private lastUsage: Parameters<typeof chatUsageToAnthropic>[0] | undefined;
+  // finish_reason arrived, but the terminal events are held back until
+  // [DONE]/EOF so a usage-only chunk sent AFTER finish_reason (Mistral et al.)
+  // is folded into message_delta. `finished` only means "terminal emitted".
+  private pendingStopReason: string | null = null;
 
   constructor(model?: string | null) {
     super({ highWaterMark: 0 });
@@ -39,6 +43,7 @@ export class ChatToMessagesSseTransform extends Transform {
   _flush(cb: TransformCallback): void {
     const tail = this.reader.flush();
     if (tail && !this.finished) this.handleEvent(tail);
+    if (this.pendingStopReason !== null) this.emitTerminal();
     cb();
   }
 
@@ -131,22 +136,7 @@ export class ChatToMessagesSseTransform extends Transform {
     if (!dataStr) return; // no (or empty) data line
     if (this.finished) return; // ignore trailing [DONE] / chunks after message_stop
     if (dataStr === "[DONE]") {
-      if (!this.started) this.startMessage();
-      this.closeThinkingBlock();
-      if (this.textBlockOpen) {
-        this.send({ type: "content_block_stop", index: this.nextIndex - 1 });
-        this.textBlockOpen = false;
-      }
-      for (const idx of this.toolBlocks.values())
-        this.send({ type: "content_block_stop", index: idx });
-      this.toolBlocks.clear();
-      this.send({
-        type: "message_delta",
-        delta: { stop_reason: "end_turn", stop_sequence: null },
-        usage: chatUsageToAnthropic(this.lastUsage),
-      });
-      this.send({ type: "message_stop" });
-      this.finished = true;
+      this.emitTerminal();
       return;
     }
     let chunk: Record<string, unknown>;
@@ -159,6 +149,9 @@ export class ChatToMessagesSseTransform extends Transform {
       this.lastUsage = chunk.usage as typeof this.lastUsage;
     if (typeof chunk.model === "string" && chunk.model)
       this.model = chunk.model;
+    // finish_reason already seen: only usage matters now (captured above); the
+    // terminal events are emitted at [DONE]/EOF with that usage folded in.
+    if (this.pendingStopReason !== null) return;
     if (!this.started) this.startMessage();
 
     const choices = chunk.choices as Array<Record<string, unknown>> | undefined;
@@ -245,23 +238,33 @@ export class ChatToMessagesSseTransform extends Transform {
       for (const idx of this.toolBlocks.values())
         this.send({ type: "content_block_stop", index: idx });
       this.toolBlocks.clear();
-      // S2: fold OpenAI usage into Anthropic shape (cache split preserved).
-      // Use lastUsage as fallback - some providers send usage on a separate
-      // chunk before finish_reason, or on a usage-only chunk after it.
-      const anthUsage = chatUsageToAnthropic(
-        (chunk.usage as Parameters<typeof chatUsageToAnthropic>[0]) ??
-          this.lastUsage,
-      );
-      this.send({
-        type: "message_delta",
-        delta: {
-          stop_reason: FINISH_TO_STOP[finish] ?? "end_turn",
-          stop_sequence: null,
-        },
-        usage: anthUsage,
-      });
-      this.send({ type: "message_stop" });
-      this.finished = true;
+      // Terminal events are emitted by emitTerminal() once the upstream ends
+      // the stream ([DONE] or EOF), so a trailing usage-only chunk still feeds
+      // the client-facing message_delta usage. Stop reason is pinned here.
+      this.pendingStopReason = FINISH_TO_STOP[finish] ?? "end_turn";
     }
+  }
+
+  private emitTerminal(): void {
+    if (this.finished) return;
+    if (!this.started) this.startMessage();
+    this.closeThinkingBlock();
+    if (this.textBlockOpen) {
+      this.send({ type: "content_block_stop", index: this.nextIndex - 1 });
+      this.textBlockOpen = false;
+    }
+    for (const idx of this.toolBlocks.values())
+      this.send({ type: "content_block_stop", index: idx });
+    this.toolBlocks.clear();
+    this.send({
+      type: "message_delta",
+      delta: {
+        stop_reason: this.pendingStopReason ?? "end_turn",
+        stop_sequence: null,
+      },
+      usage: chatUsageToAnthropic(this.lastUsage),
+    });
+    this.send({ type: "message_stop" });
+    this.finished = true;
   }
 }

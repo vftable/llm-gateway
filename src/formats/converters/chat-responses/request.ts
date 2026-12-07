@@ -248,6 +248,8 @@ export function responsesRequestToChat(
   if (body.stop != null) out.stop = body.stop as string | string[];
   if (body.seed != null) out.seed = body.seed as number;
   if (body.user != null) out.user = body.user as string;
+  if (typeof body.prompt_cache_key === "string")
+    out.prompt_cache_key = body.prompt_cache_key;
   if (body.parallel_tool_calls != null)
     out.parallel_tool_calls = body.parallel_tool_calls as boolean;
   if (body.stream != null) out.stream = body.stream as boolean;

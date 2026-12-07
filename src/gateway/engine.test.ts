@@ -8,6 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "http";
 import { Writable } from "stream";
+import { once } from "events";
 import type { AddressInfo } from "net";
 import type { Database as DB } from "better-sqlite3";
 import { openDatabase, closeDatabase } from "../db";
@@ -1546,6 +1547,204 @@ test("cross-format round-trip: a messages CLIENT against a chat-native PROVIDER 
   } finally {
     closeDatabase(db);
     await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("Mistral preserves a Responses cache key and reports the cached input separately", async () => {
+  let upstream: Record<string, unknown> = {};
+  const server = http.createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    upstream = JSON.parse(raw);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: "chat-mistral",
+        choices: [
+          {
+            message: {
+              role: "assistant",
+              content: [
+                {
+                  type: "thinking",
+                  thinking: [{ type: "text", text: "Reasoning" }],
+                },
+                { type: "text", text: "Hello" },
+                { type: "text", text: " world" },
+              ],
+            },
+            finish_reason: "stop",
+          },
+        ],
+        usage: {
+          prompt_tokens: 1029,
+          completion_tokens: 30,
+          total_tokens: 1059,
+          prompt_tokens_details: { cached_tokens: 1024 },
+        },
+      }),
+    );
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const db = openDatabase(":memory:");
+  try {
+    createProvider(db, {
+      id: "mistral",
+      name: "Mistral",
+      catalogId: "mistral",
+      apiKeys: ["test-key"],
+      baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      retryAttempts: 1,
+    });
+    const m = createModel(db, {
+      alias: "m",
+      providers: [
+        { providerId: "mistral", upstreamModel: "mistral-large-latest" },
+      ],
+    });
+    upsertPricing(db, {
+      alias: "m",
+      promptPer1m: 1,
+      cachedPer1m: 0.1,
+      completionPer1m: 2,
+      cacheWritePer1m: null,
+    });
+    const engine = new ForwardingEngine(
+      db,
+      quietLogger(),
+      new ThinkingConverter(),
+      0,
+    );
+    const { res, state } = mockRes();
+    await engine.forward(
+      { method: "POST", headers: {} } as never,
+      res as never,
+      ctxFor(
+        getModel(db, m.id)!,
+        {
+          input: "hi",
+          prompt_cache_key: "conversation-42",
+          prompt_cache_retention: "24h",
+        },
+        "/v1/responses",
+      ),
+    );
+    assert.equal(state.statusCode, 200);
+    assert.equal(upstream.prompt_cache_key, "conversation-42");
+    assert.equal(upstream.prompt_cache_retention, undefined);
+    const response = state.body;
+    assert.ok(response && typeof response === "object" && "usage" in response);
+    assert.ok("output" in response && Array.isArray(response.output));
+    assert.deepEqual(response.output[0]?.summary, [
+      { type: "summary_text", text: "Reasoning" },
+    ]);
+    assert.deepEqual(response.output[1]?.content, [
+      { type: "output_text", text: "Hello world", annotations: [] },
+    ]);
+    assert.deepEqual(response.usage, {
+      input_tokens: 1029,
+      output_tokens: 30,
+      total_tokens: 1059,
+      input_tokens_details: { cached_tokens: 1024 },
+    });
+    const log = listRequestLogs(db)[0];
+    assert.equal(log?.inputTokens, 1029);
+    assert.equal(log?.cachedTokens, 1024);
+    assert.equal(log?.costUsd, (5 + 1024 * 0.1 + 30 * 2) / 1_000_000);
+  } finally {
+    closeDatabase(db);
+    const closed = once(server, "close");
+    server.close();
+    await closed;
+  }
+});
+
+test("Mistral streams chunked answers to Messages and Responses clients", async (t) => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const deltas = [
+      {
+        content: [
+          { type: "thinking", thinking: [{ type: "text", text: "Reasoning" }] },
+          { type: "text", text: "Hello" },
+        ],
+      },
+      { content: [{ type: "text", text: " world" }] },
+    ];
+    for (const [i, delta] of deltas.entries()) {
+      const chunk = {
+        id: "chat-mistral",
+        choices: [{ index: 0, delta, finish_reason: i === 1 ? "stop" : null }],
+      };
+      res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    }
+    res.end("data: [DONE]\n\n");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const db = openDatabase(":memory:");
+  t.after(async () => {
+    closeDatabase(db);
+    const closed = once(server, "close");
+    server.close();
+    await closed;
+  });
+  createProvider(db, {
+    id: "mistral",
+    name: "Mistral",
+    catalogId: "mistral",
+    apiKeys: ["test-key"],
+    baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    retryAttempts: 1,
+  });
+  const m = createModel(db, {
+    alias: "m",
+    providers: [
+      { providerId: "mistral", upstreamModel: "magistral-small-latest" },
+    ],
+  });
+  const engine = new ForwardingEngine(
+    db,
+    quietLogger(),
+    new ThinkingConverter(),
+    0,
+  );
+  for (const path of ["/v1/messages", "/v1/responses"]) {
+    await t.test(path, async () => {
+      const { res, state } = streamRes();
+      const messages = path === "/v1/messages";
+      const body = messages
+        ? { messages: [{ role: "user", content: "hi" }], max_tokens: 100 }
+        : { input: "hi" };
+      const ctx = ctxFor(getModel(db, m.id)!, { ...body, stream: true }, path);
+      await engine.forward(
+        { method: "POST", headers: {} } as never,
+        res as never,
+        { ...ctx, isStream: true },
+      );
+      assert.equal(state.statusCode, 200);
+      const events = state.text
+        .split("\n")
+        .filter((line) => line.startsWith("data: {"))
+        .map((line) => JSON.parse(line.slice(6)));
+      const answer = messages
+        ? events
+            .filter((e) => e.delta?.type === "text_delta")
+            .map((e) => e.delta.text)
+        : events
+            .filter((e) => e.type === "response.output_text.delta")
+            .map((e) => e.delta);
+      const reasoning = messages
+        ? events
+            .filter((e) => e.delta?.type === "thinking_delta")
+            .map((e) => e.delta.thinking)
+        : events
+            .filter((e) => e.type === "response.reasoning_summary_text.delta")
+            .map((e) => e.delta);
+      assert.equal(reasoning.join(""), "Reasoning");
+      assert.equal(answer.join(""), "Hello world");
+    });
   }
 });
 

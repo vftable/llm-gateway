@@ -13,12 +13,12 @@ import type { Provider } from "../../types";
 import type { ChatCompletionChunk } from "../../formats/wire/openai-chat";
 
 const provider = { id: "mistral-test", catalogId: "mistral" } as Provider;
-const ctx = { provider } as TransformCtx;
+const ctx: TransformCtx = { provider, clientFmt: "chat", providerFmt: "chat" };
 
 // Buffered: apply the adapter's (only) response transform's typed handler.
 function liftBuffered<T>(body: unknown): T {
   const t = mistral.responseTransforms(provider)[0];
-  return (t.apply(body as never, ctx) as unknown) as T;
+  return t.apply(body as never, ctx) as unknown as T;
 }
 
 // Stream: onStreamEvent wraps a SseEventTransform; feed it an SSE byte stream
@@ -27,7 +27,9 @@ function liftStream(
   chunk: Record<string, unknown>,
 ): Promise<Array<ChatCompletionChunk | "data: [DONE]">> {
   const out: Array<ChatCompletionChunk | "data: [DONE]"> = [];
-  const t = mistral.streamTransforms(provider)[0].create(ctx) as StreamTransform;
+  const t = mistral
+    .streamTransforms(provider)[0]
+    .create(ctx) as StreamTransform;
   t.on("data", (d: Buffer) => {
     const s = String(d);
     if (s.startsWith("data: [DONE]")) out.push("data: [DONE]");
@@ -99,10 +101,7 @@ test("buffered: an existing reasoning_content is appended, not clobbered", () =>
       },
     ],
   }) as { choices: Array<{ message: Record<string, unknown> }> };
-  assert.equal(
-    out.choices[0].message.reasoning_content,
-    "previously lifted",
-  );
+  assert.equal(out.choices[0].message.reasoning_content, "previously lifted");
 });
 
 test("buffered: plain string content passes through untouched", () => {
@@ -141,7 +140,9 @@ test("stream: consecutive thinking deltas concatenate across chunks", async () =
     choices: [{ delta: { content: [think("We")] }, finish_reason: null }],
   });
   const second = await liftStream({
-    choices: [{ delta: { content: [think(" need more")] }, finish_reason: null }],
+    choices: [
+      { delta: { content: [think(" need more")] }, finish_reason: null },
+    ],
   });
   const d1 = (first[0] as ChatCompletionChunk).choices?.[0]?.delta as Record<
     string,
@@ -186,10 +187,8 @@ test("stream: mixed multi-part delta keeps non-thinking parts", async () => {
       },
     ],
   });
-  const delta = (events[0] as ChatCompletionChunk).choices?.[0]?.delta as Record<
-    string,
-    unknown
-  >;
+  const delta = (events[0] as ChatCompletionChunk).choices?.[0]
+    ?.delta as Record<string, unknown>;
   assert.equal(delta.reasoning_content, "th");
   assert.deepEqual(delta.content, [text("5 cents")]);
 });

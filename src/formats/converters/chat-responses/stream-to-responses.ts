@@ -41,6 +41,11 @@ export class StreamingResponsesBridgeTransform extends Transform {
     }
   >();
   private finished = false;
+  // finish_reason seen -> final status pinned here; response.completed is held
+  // back until [DONE]/EOF so a usage-only chunk sent AFTER finish_reason
+  // (Mistral et al.) is reflected in the client-facing usage.
+  private pendingStatus: string | null = null;
+  private lastUsage: NonNullable<ChatCompletionChunk["usage"]> | undefined;
   // Track all output items for correct type/id in output_item.done events
   private outputItems: Array<{ type: string; id: string }> = [];
 
@@ -61,14 +66,7 @@ export class StreamingResponsesBridgeTransform extends Transform {
     const tail = this.reader.flush();
     if (tail) this.processEvent(tail);
     // Emit response.completed if not already done
-    if (!this.finished) {
-      this.closeOpenBlocks();
-      this.pushSse({
-        type: "response.completed",
-        response: this.buildResponse("completed"),
-      });
-      this.finished = true;
-    }
+    if (!this.finished) this.finishResponse();
     callback();
   }
 
@@ -82,14 +80,7 @@ export class StreamingResponsesBridgeTransform extends Transform {
       }
     }
     if (!dataStr || dataStr === "[DONE]") {
-      if (dataStr === "[DONE]" && !this.finished) {
-        this.closeOpenBlocks();
-        this.pushSse({
-          type: "response.completed",
-          response: this.buildResponse("completed"),
-        });
-        this.finished = true;
-      }
+      if (dataStr === "[DONE]" && !this.finished) this.finishResponse();
       return;
     }
 
@@ -104,6 +95,11 @@ export class StreamingResponsesBridgeTransform extends Transform {
   }
 
   private translateChunk(chunk: ChatCompletionChunk): void {
+    if (this.finished) return;
+    // Usage may arrive on the finish chunk OR on a separate usage-only chunk
+    // (choices: []) sent afterwards; keep the newest for response.completed.
+    if (chunk.usage) this.lastUsage = chunk.usage;
+
     // First chunk: emit response.created + response.in_progress
     if (!this.responseId) {
       this.responseId = chunk.id || genId("resp_");
@@ -123,8 +119,14 @@ export class StreamingResponsesBridgeTransform extends Transform {
 
     const choice = chunk.choices?.[0];
     if (!choice) return;
+    // finish_reason already seen: only usage matters now (captured above);
+    // response.completed is emitted at [DONE]/EOF with that usage folded in.
+    if (this.pendingStatus !== null) return;
     const delta = choice.delta;
-    if (!delta) return;
+    if (!delta) {
+      if (choice.finish_reason) this.handleFinish(choice.finish_reason);
+      return;
+    }
 
     // Handle role delta (first chunk often has role only)
     if (delta.role) {
@@ -151,9 +153,7 @@ export class StreamingResponsesBridgeTransform extends Transform {
     }
 
     // Handle finish
-    if (choice.finish_reason) {
-      this.handleFinish(choice.finish_reason, chunk.usage);
-    }
+    if (choice.finish_reason) this.handleFinish(choice.finish_reason);
   }
 
   private handleReasoningDelta(delta: {
@@ -364,16 +364,7 @@ export class StreamingResponsesBridgeTransform extends Transform {
     this.toolCallBlocks.clear();
   }
 
-  private handleFinish(
-    finishReason: string,
-    usage?: {
-      prompt_tokens?: number;
-      completion_tokens?: number;
-      total_tokens?: number;
-      prompt_tokens_details?: unknown;
-      completion_tokens_details?: unknown;
-    },
-  ): void {
+  private handleFinish(finishReason: string): void {
     this.closeOpenBlocks();
 
     // Mark output items as done
@@ -385,16 +376,23 @@ export class StreamingResponsesBridgeTransform extends Transform {
       });
     }
 
-    // Emit response.completed
-    const status = FINISH_TO_STATUS[finishReason] || "completed";
+    // Pin the terminal status; response.completed (with the final usage) is
+    // emitted by finishResponse() at [DONE]/EOF.
+    this.pendingStatus = FINISH_TO_STATUS[finishReason] || "completed";
+  }
+
+  private finishResponse(): void {
+    if (this.finished) return;
+    this.closeOpenBlocks();
+    const status = this.pendingStatus ?? "completed";
     const response = this.buildResponse(status);
-    if (usage) {
+    if (this.lastUsage) {
       response.usage = {
-        input_tokens: usage.prompt_tokens,
-        output_tokens: usage.completion_tokens,
-        total_tokens: usage.total_tokens,
-        input_tokens_details: usage.prompt_tokens_details,
-        output_tokens_details: usage.completion_tokens_details,
+        input_tokens: this.lastUsage.prompt_tokens,
+        output_tokens: this.lastUsage.completion_tokens,
+        total_tokens: this.lastUsage.total_tokens,
+        input_tokens_details: this.lastUsage.prompt_tokens_details,
+        output_tokens_details: this.lastUsage.completion_tokens_details,
       };
     }
     this.pushSse({ type: "response.completed", response });

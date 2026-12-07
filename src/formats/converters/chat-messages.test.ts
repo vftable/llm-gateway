@@ -607,6 +607,41 @@ test("S2 streaming: Anthropic cache usage merges start+delta into chat usage", a
   assert.equal(usage.prompt_tokens_details?.cached_tokens, 6);
 });
 
+// Some providers (Mistral) send finish_reason first and the full usage on a
+// separate usage-only chunk AFTER it. The terminal message_delta must wait
+// for that chunk, or the client-facing usage loses the cache split.
+test("S2 streaming: usage-only chunk after finish_reason is folded into message_delta", async () => {
+  const input =
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "hi" } }] })}\n\n` +
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n` +
+    `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 40 } } })}\n\n` +
+    `data: [DONE]\n\n`;
+  const events = parseAnthropicSse(
+    await runSse(new ChatToMessagesSseTransform("m"), input),
+  );
+  const deltas = events.filter((e) => e.event === "message_delta");
+  assert.equal(deltas.length, 1);
+  // Parsed SSE frame; shapes asserted below.
+  const payload = deltas[0].data;
+  const stop = payload.delta as { stop_reason?: string };
+  assert.equal(stop.stop_reason, "end_turn");
+  const usage = payload.usage as {
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_input_tokens?: number;
+  };
+  // prompt(100) - cached(40) = input 60; cache split preserved.
+  assert.equal(usage.input_tokens, 60);
+  assert.equal(usage.output_tokens, 5);
+  assert.equal(usage.cache_read_input_tokens, 40);
+  // Terminal event order is unchanged: exactly one message_stop, last.
+  assert.deepEqual(
+    events.slice(-2).map((e) => e.event),
+    ["message_delta", "message_stop"],
+  );
+  assert.equal(events.filter((e) => e.event === "message_stop").length, 1);
+});
+
 // ===========================================================================
 // Streaming tool calls - per the format-route completeness audit, the
 // buffered tool_use<->tool_calls mapping (R1/R2/round-trip above) was tested,

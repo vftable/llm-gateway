@@ -586,6 +586,28 @@ from either step is cached, so `GET /providers/:id/transforms/resolved`
 can reproduce the same composition outside a live request, purely for
 inspection - it's the same logic, not a separate approximation of it.
 
+## Mistral prompt caching
+
+Reuse `prompt_cache_key` on requests with the same model and shared prefix.
+Use a stable, non-sensitive conversation or workflow ID. Keep the system prompt
+and tools unchanged. Append new turns after the existing history.
+
+The gateway keeps explicit keys from Chat Completions and Responses requests.
+Otherwise, it derives a key from the Chat `user`, the Messages session ID, or
+the start of the first forwarded message. It also sets `x-affinity` on
+Mistral's global, EU, and US hosts to keep requests on the same route when possible.
+
+Mistral caches prompts in 64-token blocks. A key does not guarantee a hit.
+Check `usage.prompt_tokens_details.cached_tokens` in Chat Completions,
+`usage.input_tokens_details.cached_tokens` in Responses, or
+`usage.cache_read_input_tokens` in Messages. Set the alias's cached input rate
+from [Mistral pricing](https://docs.mistral.ai/inference/pricing). Most models
+charge 10% of the input rate, but some use a different rate.
+See [Mistral prompt caching](https://docs.mistral.ai/inference/conversations/advanced/prompt-caching).
+
+When Mistral sends answer text as typed chunks, the gateway joins the text
+for Responses and streamed Messages. Reasoning stays separate from the answer.
+
 ## OpenCode Zen's anonymous free tier
 
 Zen free-tier models (`-free` ids plus `big-pickle`) are refused unless the

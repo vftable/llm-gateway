@@ -42,7 +42,12 @@ const MESSAGE_FIELDS: Record<string, readonly string[]> = {
 
 // Fields Mistral rejects at the request top level (verified against its
 // OpenAPI spec) - dropped outright.
-const STRIP_BODY_FIELDS = ["prompt_cache_retention", "store", "user"];
+const STRIP_BODY_FIELDS = [
+  "prompt_cache_retention",
+  "stream_options",
+  "store",
+  "user",
+];
 
 // gateway-internal markers consumed by other providers' defaults; useless here.
 const STRIP_INTERNAL_FIELDS = ["_reasoning_summary", "_thinking_disabled"];
@@ -100,7 +105,8 @@ function scrubForMistral(body: Record<string, unknown>): unknown {
     delete body[field];
   }
   for (const [from, to] of RENAME_BODY_FIELDS) {
-    if (body[from] !== undefined && body[to] === undefined) body[to] = body[from];
+    if (body[from] !== undefined && body[to] === undefined)
+      body[to] = body[from];
     delete body[from];
   }
   if (
@@ -164,39 +170,51 @@ function partThinkingText(part: unknown): string | null {
     .join("");
 }
 
-// Lift thinking text out of one message/delta whose `content` may be a string,
-// null, or a ContentChunk[]. Mutates `target` in place: sets
-// `reasoning_content` (+ `reasoning_details` for buffered responses -
-// the chat->responses converter reads only that shape) and rewrites `content`
-// to the remaining parts, or "" when everything was thinking. A no-op for
-// string/null content and when no thinking chunk is present.
+// Separate thinking from the answer. Only flatten text for cross-format clients.
 function liftThinking(
   target: Record<string, unknown>,
-  opts: { details?: boolean } = {},
+  opts: { bridge: boolean; details?: boolean },
 ): void {
   if (!Array.isArray(target.content)) return;
   const { thinkingText, rest } = splitThinkingParts(target.content);
+  if (opts.bridge) {
+    let text = "";
+    for (const part of rest) {
+      if (
+        part &&
+        typeof part === "object" &&
+        "type" in part &&
+        part.type === "text" &&
+        "text" in part &&
+        typeof part.text === "string"
+      ) {
+        text += part.text;
+      }
+    }
+    target.content = text;
+  }
   if (!thinkingText) return;
   target.reasoning_content =
     typeof target.reasoning_content === "string"
       ? target.reasoning_content + thinkingText
       : thinkingText;
   if (opts.details) {
-    target.reasoning_details = [
-      { type: "reasoning.text", text: thinkingText },
-    ];
+    target.reasoning_details = [{ type: "reasoning.text", text: thinkingText }];
   }
-  target.content = rest.length ? rest : "";
+  if (!opts.bridge) target.content = rest.length ? rest : "";
 }
 
 // Streaming-chunk view of what liftThinking touches.
 type StreamChunk = ChatCompletionChunk;
 
 // Rewrite one chat completion chunk's deltas in place. Never drops the chunk.
-function liftThinkingInStreamChunk(chunk: StreamChunk): StreamChunk {
+function liftThinkingInStreamChunk(
+  chunk: StreamChunk,
+  bridge: boolean,
+): StreamChunk {
   for (const choice of chunk?.choices ?? []) {
     const delta = (choice as { delta?: Record<string, unknown> }).delta;
-    if (delta) liftThinking(delta);
+    if (delta) liftThinking(delta, { bridge });
   }
   return chunk;
 }
@@ -204,53 +222,74 @@ function liftThinkingInStreamChunk(chunk: StreamChunk): StreamChunk {
 // Rewrite a buffered chat completion response in place (`details` on - the
 // buffered chat->responses converter reads reasoning_details, not
 // reasoning_content, so both fields get set).
-function liftThinkingInResponse(body: unknown): unknown {
+function liftThinkingInResponse(body: unknown, bridge: boolean): unknown {
   if (!body || typeof body !== "object") return body;
   const choices = (body as Record<string, unknown>).choices;
   if (!Array.isArray(choices)) return body;
   for (const choice of choices) {
     const msg = (choice as { message?: Record<string, unknown> }).message;
-    if (msg) liftThinking(msg, { details: true });
+    if (msg) liftThinking(msg, { bridge, details: true });
   }
   return body;
 }
 
-
 // --- cache affinity ---------------------------------------------------------
 
-// Mistral's prompt cache is prefix-based and instance-local: identical prefixes
-// only hit on the instance already holding them. mistral-vibe's runtime config
-// pins a session by sending `prompt_cache_key` AND stamping `x-affinity` with
-// the root session id on EVERY request (replacing any client value). Both carry
-// the same key here. Header only goes to first-party Mistral hosts - proxies
-// and self-hosted Mistral-compatible servers keep byte-identical requests.
+// Keep affinity on first-party hosts only. Mistral Vibe uses this header to
+// keep a session on the same backend as its cached prompt prefix.
 const AFFINITY_HOSTS: Record<string, true> = {
   "api.mistral.ai": true,
   "api.eu.mistral.ai": true,
+  "api.us.mistral.ai": true,
 };
 const AFFINITY_HEADER = "x-affinity";
 
-// Per-conversation key: client prompt_cache_key, else OpenAI `user`, else
-// Anthropic metadata.user_id session_id, else a hash of the stable prefix
-// (first two messages - system + first user turn, which history never rewrites
-// and only appends to). Anonymous conversations thus spread across shards
-// instead of sharing one gateway-wide constant, and each stays pinned across
-// turns. Null when there is no prefix at all - nothing stable to pin.
-function sessionCacheKey(body: Record<string, unknown>): string | null {
-  if (typeof body.prompt_cache_key === "string" && body.prompt_cache_key)
+const CACHE_SESSION = "mistral:cache-session";
+const CACHE_PREFIX_CHARS = 256;
+
+function hashCacheKey(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 16);
+}
+
+function metadataSession(metadata: unknown): string | undefined {
+  if (!metadata || typeof metadata !== "object" || !("user_id" in metadata))
+    return undefined;
+  return parseAnthropicUserId(metadata.user_id)?.session_id;
+}
+
+function sessionCacheKey(
+  body: Record<string, unknown>,
+  convertedSession: unknown,
+): string | undefined {
+  if (typeof body.prompt_cache_key === "string" && body.prompt_cache_key.trim())
     return body.prompt_cache_key;
-  if (typeof body.user === "string" && body.user)
-    return createHash("sha256").update(body.user).digest("hex").slice(0, 16);
-  const metadata = body.metadata as Record<string, unknown> | undefined;
-  const identity = parseAnthropicUserId(metadata?.user_id);
-  if (identity)
-    return createHash("sha256")
-      .update(identity.session_id)
-      .digest("hex")
-      .slice(0, 16);
-  if (!Array.isArray(body.messages) || body.messages.length === 0) return null;
-  const prefix = JSON.stringify([body.messages[0], body.messages[1] ?? null]);
-  return createHash("sha256").update(prefix).digest("hex").slice(0, 16);
+  const identity =
+    typeof body.user === "string" && body.user
+      ? body.user
+      : convertedSession || metadataSession(body.metadata);
+  if (typeof identity === "string" && identity) return hashCacheKey(identity);
+
+  // Keep the key stable as history grows or a long first message varies at
+  // the end. Mistral still checks the actual token prefix before reuse.
+  if (Array.isArray(body.messages) && body.messages.length > 0) {
+    const first = scrubMessage(body.messages[0]);
+    if (
+      first &&
+      typeof first === "object" &&
+      "role" in first &&
+      "content" in first &&
+      typeof first.content === "string"
+    ) {
+      return hashCacheKey(
+        JSON.stringify([
+          first.role,
+          first.content.slice(0, CACHE_PREFIX_CHARS),
+        ]),
+      );
+    }
+    return hashCacheKey(JSON.stringify(first));
+  }
+  return undefined;
 }
 
 // Hostname of the upstream this provider row points at (null if malformed).
@@ -276,22 +315,25 @@ function stampAffinityHeader(
   headers[AFFINITY_HEADER] = key;
 }
 
-// Runs before mistral:compat so `user` / `metadata.user_id` are still present.
+// Runs before mistral:compat so `user` is still present.
 function mistralCacheAffinity(provider: Provider): AnyRequestTransform {
-  const mistralHosted =
-    AFFINITY_HOSTS[upstreamHost(provider) ?? ""] === true;
+  const mistralHosted = AFFINITY_HOSTS[upstreamHost(provider) ?? ""] === true;
   return onRequest(
     "chat",
     "mistral:cache",
     (body, ctx) => {
       const b = body as unknown as Record<string, unknown>;
-      const key = sessionCacheKey(b);
-      // No identity and no message prefix (e.g. tool-selection probes) - there
-      // is nothing stable to pin, so don't invent one.
-      if (key === null) return body;
-      if (b.prompt_cache_key === undefined) b.prompt_cache_key = key;
-      // Headers only for first-party Mistral - see AFFINITY_HOSTS above.
-      if (mistralHosted && ctx.headers) stampAffinityHeader(ctx.headers, key);
+      const key = sessionCacheKey(b, ctx.state?.[CACHE_SESSION]);
+      if (key === undefined) {
+        delete b.prompt_cache_key;
+        return body;
+      }
+      b.prompt_cache_key = key;
+      if (mistralHosted && ctx.headers) {
+        // A JSON key can contain characters that HTTP headers cannot carry.
+        const affinity = /^[\x21-\x7e]+$/.test(key) ? key : hashCacheKey(key);
+        stampAffinityHeader(ctx.headers, affinity);
+      }
       return body;
     },
     { label: "Mistral cache affinity", group: "Mistral" },
@@ -301,14 +343,23 @@ function mistralCacheAffinity(provider: Provider): AnyRequestTransform {
 class MistralAdapter extends OpenAICompatibleAdapter {
   override requestTransforms(_p: Provider): AnyRequestTransform[] {
     return [
+      onRequest(
+        "messages",
+        "mistral:cache-session",
+        (body, ctx) => {
+          if (ctx.providerFmt === "chat") {
+            (ctx.state ??= {})[CACHE_SESSION] = metadataSession(body.metadata);
+          }
+          return body;
+        },
+        { label: "Mistral cache session", group: "Mistral" },
+      ),
       mistralCacheAffinity(_p),
       onRequest(
         "chat",
         "mistral:compat",
         (body) =>
-          scrubForMistral(
-            body as unknown as Record<string, unknown>,
-          ) as never,
+          scrubForMistral(body as unknown as Record<string, unknown>) as never,
         { label: "Mistral request compat", group: "Mistral" },
       ),
     ];
@@ -318,8 +369,8 @@ class MistralAdapter extends OpenAICompatibleAdapter {
   // reasoning_content / reasoning_details fields the wire bridges consume.
   override responseTransforms(_p: Provider): AnyResponseTransform[] {
     return [
-      onResponse("chat", "mistral:thinking", (body) => {
-        liftThinkingInResponse(body);
+      onResponse("chat", "mistral:thinking", (body, ctx) => {
+        liftThinkingInResponse(body, ctx.clientFmt === "responses");
         return body as never;
       }),
     ];
@@ -327,12 +378,12 @@ class MistralAdapter extends OpenAICompatibleAdapter {
 
   override streamTransforms(_p: Provider): AnyStreamTransform[] {
     return [
-      onStreamEvent("chat", "mistral:thinking-stream", (chunk) =>
-        liftThinkingInStreamChunk(chunk),
+      onStreamEvent("chat", "mistral:thinking-stream", (chunk, ctx) =>
+        liftThinkingInStreamChunk(chunk, ctx.clientFmt !== "chat"),
       ),
     ];
   }
- 
+
   // --- usage -----------------------------------------------------------------
   override supportsKeyUsage(_ctx: UsageCtx): boolean {
     return true;
@@ -438,8 +489,12 @@ class MistralAdapter extends OpenAICompatibleAdapter {
     // Tag decides which half a key reports; untagged keys see both.
     const kind = ctx.keyMetadata?.kind;
     const windows: ProviderKeyUsageWindow[] = [];
-    if (kind !== "vibe" && api) windows.push(toWindow("mistral-api", "API usage (billing period)", api));
-    if (kind !== "api" && vibe) windows.push(toWindow("mistral-vibe", "Vibe usage (billing period)", vibe));
+    if (kind !== "vibe" && api)
+      windows.push(toWindow("mistral-api", "API usage (billing period)", api));
+    if (kind !== "api" && vibe)
+      windows.push(
+        toWindow("mistral-vibe", "Vibe usage (billing period)", vibe),
+      );
     return { windows };
   }
 }

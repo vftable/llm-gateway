@@ -767,6 +767,48 @@ test("streaming (forward): content deltas -> response.output_text.delta events, 
   assert.equal(response.usage?.output_tokens, 2);
 });
 
+// Mistral sends finish_reason first and usage on a separate trailing chunk
+// (choices: []). response.completed must wait for it so cached_tokens survive.
+test("streaming (forward): usage-only chunk after finish_reason reaches response.completed", async () => {
+  const raw = await runTransform(new StreamingResponsesBridgeTransform(), [
+    chatSseFrame({
+      id: "cc3",
+      created: 100,
+      model: "m",
+      choices: [{ index: 0, delta: { content: "hi" } }],
+    }),
+    chatSseFrame({
+      id: "cc3",
+      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+    }),
+    chatSseFrame({
+      id: "cc3",
+      choices: [],
+      usage: {
+        prompt_tokens: 100,
+        completion_tokens: 5,
+        total_tokens: 105,
+        prompt_tokens_details: { cached_tokens: 40 },
+      },
+    }),
+    "data: [DONE]\n\n",
+  ]);
+  const events = parseResponsesSse(raw);
+  const completedEvents = events.filter((e) => e.type === "response.completed");
+  assert.equal(completedEvents.length, 1);
+  // Parsed SSE frame; the bridge's completed response shape.
+  const completed = completedEvents[0] as { response: ResponsesResponse };
+  assert.equal(completed.response.status, "completed");
+  assert.equal(completed.response.usage?.input_tokens, 100);
+  assert.equal(completed.response.usage?.output_tokens, 5);
+  assert.equal(completed.response.usage?.total_tokens, 105);
+  assert.deepEqual(completed.response.usage?.input_tokens_details, {
+    cached_tokens: 40,
+  });
+  // Still the terminal event - nothing emitted after it.
+  assert.equal(events[events.length - 1].type, "response.completed");
+});
+
 test("streaming (forward): reasoning deltas -> response.reasoning_summary_text.delta events, closed before text starts", async () => {
   const raw = await runTransform(new StreamingResponsesBridgeTransform(), [
     chatSseFrame({
